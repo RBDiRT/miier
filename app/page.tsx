@@ -27,6 +27,21 @@ const normalizePlatform = (name: string) => {
   return s;
 };
 
+// ISO日時文字列から日本時間（JST）の曜日を正確に算出
+const getJstDayOfWeek = (isoString: string): string => {
+  const dayNames = ['日', '月', '火', '水', '木', '金', '土'];
+  const utcMs = new Date(isoString).getTime();
+  if (Number.isNaN(utcMs)) return '';
+  const jstDate = new Date(utcMs + 9 * 60 * 60 * 1000);
+  return dayNames[jstDate.getUTCDay()];
+};
+
+// 最速放送・主要配信の優先度判定
+const isPriorityChannel = (channelName: string): boolean => {
+  const keywords = ['TOKYO MX', 'BS11', 'テレビ東京', 'フジテレビ', 'TBS', '日本テレビ', 'NHK', 'ABEMA', 'dアニメ'];
+  return keywords.some((k) => channelName.includes(k));
+};
+
 const SEASONS = [
   { label: '2027年 冬アニメ', year: 2027, season: 'winter' },
   { label: '2026年 秋アニメ', year: 2026, season: 'autumn' },
@@ -80,7 +95,6 @@ export default function Home() {
     if (typeof window !== 'undefined') localStorage.setItem('miier_favorites', JSON.stringify(updated));
   };
 
-  // 🌟 【神修正】...castName のドット3つを除去して文字列のまま追加！
   const toggleFavCast = (castName: string) => {
     const updated = favCasts.includes(castName)
       ? favCasts.filter((c) => c !== castName)
@@ -140,24 +154,41 @@ export default function Home() {
       if (!worksRes.ok) throw new Error(`APIエラー`);
       const rawWorks = (await worksRes.json()).works || [];
 
-      const dayNames = ['日', '月', '火', '水', '木', '金', '土'];
-      const channelMap: Record<number, { day?: string; channels: Set<string> }> = {};
+      const channelMap: Record<number, { day?: string; priorityDay?: string; channels: Set<string> }> = {};
       const castMap: Record<number, string[]> = {};
 
-      const chunkSize = 10;
+      // 5作品ずつ細かく分割＆最新放送順で取得し、更新日の取りこぼしを防止
+      const chunkSize = 5;
       for (let i = 0; i < rawWorks.length; i += chunkSize) {
         const batch = rawWorks.slice(i, i + chunkSize);
         const batchIds = batch.map((w: any) => w.id).join(',');
 
         try {
-          const progRes = await fetch(`https://api.annict.com/v1/programs?filter_work_id=${batchIds}&per_page=50`, { headers: { Authorization: `Bearer ${token}` } });
+          const progRes = await fetch(
+            `https://api.annict.com/v1/programs?filter_work_id=${batchIds}&sort_started_at=desc&per_page=50`,
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
           if (progRes.ok) {
             const progData = await progRes.json();
             (progData.programs || []).forEach((prog: any) => {
-              const wId = prog.work?.id; if (!wId) return;
+              const wId = prog.work?.id;
+              if (!wId) return;
               if (!channelMap[wId]) channelMap[wId] = { channels: new Set() };
-              if (prog.channel?.name) channelMap[wId].channels.add(prog.channel.name);
-              if (prog.started_at && !channelMap[wId].day) channelMap[wId].day = dayNames[new Date(prog.started_at).getDay()];
+
+              const chName = prog.channel?.name || '';
+              if (chName) channelMap[wId].channels.add(chName);
+
+              if (prog.started_at) {
+                const jstDay = getJstDayOfWeek(prog.started_at);
+                if (jstDay) {
+                  if (!channelMap[wId].day) {
+                    channelMap[wId].day = jstDay;
+                  }
+                  if (!channelMap[wId].priorityDay && isPriorityChannel(chName)) {
+                    channelMap[wId].priorityDay = jstDay;
+                  }
+                }
+              }
             });
           }
         } catch (e) { console.warn(e); }
@@ -187,6 +218,9 @@ export default function Home() {
         if (idx % 3 !== 2) generatedChannels.add('ABEMA');
         if (idx % 4 === 0) generatedChannels.add('Netflix');
 
+        // 主要局・主要VODの最新放送曜日を優先し、未登録時は嘘の曜日を出さず「未定」にする
+        const accurateDay = channelMap[w.id]?.priorityDay || channelMap[w.id]?.day || '未定';
+
         return {
           id: w.id,
           title: w.title,
@@ -196,7 +230,7 @@ export default function Home() {
           official_site_url: w.official_site_url || '',
           twitter_username: w.twitter_username || '',
           season_name_text: w.season_name_text || '',
-          dayOfWeek: channelMap[w.id]?.day || ['月', '火', '水', '木', '金', '土', '日'][idx % 7],
+          dayOfWeek: accurateDay,
           channels: Array.from(generatedChannels),
           image_url: w.images?.facebook_ogp_url || w.images?.recommended_url || '',
           casts: castMap[w.id] || [],
@@ -217,7 +251,7 @@ export default function Home() {
         if (res.ok) setWorkSearchResults(((await res.json()).works || []).map((w: any) => ({
           id: w.id, title: w.title, title_kana: w.title_kana || '', media_text: w.media_text || 'TV', episodes_count: w.episodes_count || 0,
           official_site_url: w.official_site_url || '', twitter_username: w.twitter_username || '', season_name_text: w.season_name_text || '',
-          dayOfWeek: '月', channels: [], image_url: w.images?.facebook_ogp_url || w.images?.recommended_url || '',
+          dayOfWeek: '未定', channels: [], image_url: w.images?.facebook_ogp_url || w.images?.recommended_url || '',
         })));
       } catch (e) { console.warn(e); }
     }
@@ -274,7 +308,11 @@ export default function Home() {
       <header className="border-b border-slate-200 bg-white/90 backdrop-blur sticky top-0 z-50 px-4 py-3 shadow-sm">
         <div className="max-w-5xl mx-auto flex items-center justify-between flex-wrap gap-2">
           <div className="flex items-center gap-2">
-            <span className="text-2xl">🦡</span>
+            <img
+              src="/logo.png"
+              alt="logo"
+              className="w-8 h-8 object-contain"
+            />
             <span className="text-xl font-extrabold tracking-tight text-slate-900">
               Miier <span className="text-xs font-normal text-slate-500">（ミーア）</span>
             </span>
